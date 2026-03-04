@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+
+# git-stash-stack: Stack-based management for git stash
+# Usage: stash-stack <command> [args]
+
+set -e
+
+STASH_FILE=".git/stash-stack-names"
+SCRIPT_NAME=$(basename "$0")
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Ensure we're in a git repository
+ensure_git_repo() {
+    if ! git rev-parse --git-dir >/dev/null 2>&1; then
+        echo -e "${RED}Error: Not in a git repository${NC}" >&2
+        exit 1
+    fi
+}
+
+# Load stash names
+load_names() {
+    if [ -f "$STASH_FILE" ]; then
+        while IFS='|' read -r index name; do
+            if [[ -n "$index" ]] && [[ "$index" =~ ^[0-9]+$ ]]; then
+                STASH_NAMES["$index"]="$name"
+            fi
+        done < "$STASH_FILE"
+    fi
+}
+
+# Save stash names
+save_names() {
+    if [ ${#STASH_NAMES[@]} -gt 0 ]; then
+        for index in "${!STASH_NAMES[@]}"; do
+            echo "${index}|${STASH_NAMES[$index]}"
+        done > "$STASH_FILE"
+    else
+        rm -f "$STASH_FILE"
+    fi
+}
+
+# Convert index to stash ref (1 -> stash@{0}, 2 -> stash@{1}, etc.)
+index_to_ref() {
+    local index=$1
+    echo "stash@{$((index - 1))}"
+}
+
+# Validate index exists
+validate_index() {
+    local index=$1
+    local count=$(git stash list | wc -l)
+    if [ "$index" -lt 1 ] || [ "$index" -gt "$count" ]; then
+        echo -e "${RED}Error: Invalid index $index. Valid range: 1-$count${NC}" >&2
+        exit 1
+    fi
+}
+
+# Command: list
+cmd_list() {
+    ensure_git_repo
+    declare -A STASH_NAMES
+    load_names
+
+    local stashes=$(git stash list)
+    local count=$(echo "$stashes" | wc -l)
+
+    if [ "$count" -eq 0 ]; then
+        echo -e "${YELLOW}No stashes found${NC}"
+        return
+    fi
+
+    echo -e "${BLUE}Stash Stack ($count entries)${NC}"
+    echo
+
+    local index=1
+    while IFS= read -r line; do
+        local ref=$(echo "$line" | cut -d: -f1)
+        local message=$(echo "$line" | cut -d: -f3- | sed 's/^ //')
+        local output="  $(printf '%2d' "$index"). $ref: $message"
+        if [[ -v STASH_NAMES[$index] ]]; then
+            output="  $(printf '%2d' "$index"). $ref: ${GREEN}[${STASH_NAMES[$index]}]${NC} $message"
+        fi
+        echo -e "$output"
+        index=$((index + 1))
+    done <<< "$stashes"
+}
+
+# Command: name
+cmd_name() {
+    ensure_git_repo
+    declare -A STASH_NAMES
+    load_names
+
+    if [ $# -lt 2 ]; then
+        echo -e "${RED}Usage: $SCRIPT_NAME name <index> <name>${NC}" >&2
+        exit 1
+    fi
+
+    local index=$1
+    local name=$2
+    shift 2
+
+    # If more args, concatenate them
+    if [ $# -gt 0 ]; then
+        name="$name $*"
+    fi
+
+    validate_index "$index"
+
+    STASH_NAMES["$index"]="$name"
+    save_names
+
+    echo -e "${GREEN}Named stash $index as: $name${NC}"
+}
+
+# Command: pop
+cmd_pop() {
+    ensure_git_repo
+    declare -A STASH_NAMES
+    load_names
+
+    if [ $# -lt 1 ]; then
+        echo -e "${RED}Usage: $SCRIPT_NAME pop <index>${NC}" >&2
+        exit 1
+    fi
+
+    local index=$1
+    validate_index "$index"
+
+    local ref=$(index_to_ref "$index")
+    echo -e "${BLUE}Popping stash $index ($ref)${NC}"
+
+    # Shift remaining names down
+    declare -A new_names
+    for i in "${!STASH_NAMES[@]}"; do
+        if [[ -n "$i" ]] && [[ "$i" =~ ^[0-9]+$ ]]; then
+            if [ "$i" -gt "$index" ]; then
+                new_names["$((i - 1))"]="${STASH_NAMES[$i]}"
+            elif [ "$i" -lt "$index" ]; then
+                new_names["$i"]="${STASH_NAMES[$i]}"
+            fi
+        fi
+    done
+    STASH_NAMES=()
+    for i in "${!new_names[@]}"; do
+        STASH_NAMES["$i"]="${new_names[$i]}"
+    done
+    save_names
+
+    git stash pop "$ref"
+}
+
+# Command: drop
+cmd_drop() {
+    ensure_git_repo
+    declare -A STASH_NAMES
+    load_names
+
+    if [ $# -lt 1 ]; then
+        echo -e "${RED}Usage: $SCRIPT_NAME drop <index>${NC}" >&2
+        exit 1
+    fi
+
+    local index=$1
+    validate_index "$index"
+
+    local ref=$(index_to_ref "$index")
+    echo -e "${YELLOW}Dropping stash $index ($ref)${NC}"
+
+    # Shift remaining names down
+    declare -A new_names
+    for i in "${!STASH_NAMES[@]}"; do
+        if [[ -n "$i" ]] && [[ "$i" =~ ^[0-9]+$ ]]; then
+            if [ "$i" -gt "$index" ]; then
+                new_names["$((i - 1))"]="${STASH_NAMES[$i]}"
+            elif [ "$i" -lt "$index" ]; then
+                new_names["$i"]="${STASH_NAMES[$i]}"
+            fi
+        fi
+    done
+    STASH_NAMES=()
+    for i in "${!new_names[@]}"; do
+        STASH_NAMES["$i"]="${new_names[$i]}"
+    done
+    save_names
+
+    git stash drop "$ref"
+}
+
+# Command: show
+cmd_show() {
+    ensure_git_repo
+    declare -A STASH_NAMES
+    load_names
+
+    if [ $# -lt 1 ]; then
+        echo -e "${RED}Usage: $SCRIPT_NAME show <index>${NC}" >&2
+        exit 1
+    fi
+
+    local index=$1
+    validate_index "$index"
+
+    local ref=$(index_to_ref "$index")
+
+    echo -e "${BLUE}Showing stash $index ($ref)${NC}"
+    if [[ -v STASH_NAMES[$index] ]]; then
+        echo -e "${GREEN}Name: ${STASH_NAMES[$index]}${NC}"
+    fi
+    echo
+    git stash show -p "$ref"
+}
+
+# Command: apply
+cmd_apply() {
+    ensure_git_repo
+
+    if [ $# -lt 1 ]; then
+        echo -e "${RED}Usage: $SCRIPT_NAME apply <index>${NC}" >&2
+        exit 1
+    fi
+
+    local index=$1
+    validate_index "$index"
+
+    local ref=$(index_to_ref "$index")
+    echo -e "${BLUE}Applying stash $index ($ref)${NC}"
+
+    git stash apply "$ref"
+}
+
+# Command: help
+cmd_help() {
+    cat << EOF
+${BLUE}git-stash-stack${NC} - Stack-based management for git stash
+
+${GREEN}USAGE:${NC}
+    $SCRIPT_NAME <command> [args]
+
+${GREEN}COMMANDS:${NC}
+    list                    List all stashes with indices and names
+    name <index> <name>     Name a stash for easy reference
+    pop <index>             Pop (remove and apply) a specific stash
+    drop <index>            Drop a specific stash
+    show <index>            Show the diff of a specific stash
+    apply <index>           Apply a stash without removing it
+    help                    Show this help message
+
+${GREEN}EXAMPLES:${NC}
+    $SCRIPT_NAME list
+    $SCRIPT_NAME name 1 "bugfix for login"
+    $SCRIPT_NAME pop 1
+    $SCRIPT_NAME show 2
+    $SCRIPT_NAME drop 3
+
+${GREEN}NOTES:${NC}
+    - Indices start at 1 (top of stack)
+    - Names are stored in .git/stash-stack-names
+    - Stash names are automatically shifted when stashes are popped/dropped
+
+EOF
+}
+
+# Main
+main() {
+    if [ $# -eq 0 ]; then
+        cmd_help
+        exit 0
+    fi
+
+    local command=$1
+    shift
+
+    case "$command" in
+        list)
+            cmd_list "$@"
+            ;;
+        name)
+            cmd_name "$@"
+            ;;
+        pop)
+            cmd_pop "$@"
+            ;;
+        drop)
+            cmd_drop "$@"
+            ;;
+        show)
+            cmd_show "$@"
+            ;;
+        apply)
+            cmd_apply "$@"
+            ;;
+        help|--help|-h)
+            cmd_help
+            ;;
+        *)
+            echo -e "${RED}Error: Unknown command '$command'${NC}" >&2
+            echo -e "${YELLOW}Run '$SCRIPT_NAME help' for usage${NC}" >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
